@@ -22,6 +22,7 @@ import (
 
 	"github.com/henrygd/beszel/internal/entities/container"
 	"github.com/henrygd/beszel/internal/entities/monitor"
+	"github.com/henrygd/beszel/internal/entities/proxmox"
 	"github.com/henrygd/beszel/internal/entities/smart"
 	"github.com/henrygd/beszel/internal/entities/system"
 	"github.com/henrygd/beszel/internal/entities/systemd"
@@ -215,7 +216,7 @@ func (sys *System) update() error {
 	}
 
 	// Fetch and save SMART devices when system first comes online or at intervals
-	if backgroundSmartFetchEnabled() && sys.detailsFetched.Load() && !sys.fromSignoz() {
+	if backgroundSmartFetchEnabled() && sys.detailsFetched.Load() {
 		if sys.smartInterval <= 0 {
 			sys.smartInterval = time.Hour
 		}
@@ -229,7 +230,7 @@ func (sys *System) update() error {
 	}
 
 	// Fetch and save ZFS pool details when system first comes online or at intervals
-	if backgroundZfsFetchEnabled() && sys.detailsFetched.Load() && sys.supportsZfsData() && !sys.fromSignoz() {
+	if backgroundZfsFetchEnabled() && sys.detailsFetched.Load() && sys.supportsZfsData() {
 		if sys.zfsInterval <= 0 {
 			sys.zfsInterval = time.Hour
 		}
@@ -258,7 +259,19 @@ func (sys *System) handlePaused() {
 	}
 }
 
-// createRecords updates the system record and adds system_stats and container_stats records
+// maxRebootGap limits reboot alerts to quick reboots. Longer outages are left to the status alert.
+const maxRebootGap = time.Hour
+
+// hasRebooted reports whether uptime went backwards since the last recorded update.
+// Zero means the uptime is unknown, such as when the agent failed to read it.
+func hasRebooted(prev, current system.Info, now time.Time) bool {
+	if prev.Uptime == 0 || current.Uptime == 0 || current.Uptime >= prev.Uptime {
+		return false
+	}
+	return now.Sub(time.Unix(prev.LastSeen, 0)) <= maxRebootGap
+}
+
+// createRecords updates the system record and adds system_stats, container_stats, and related records
 func (sys *System) createRecords(data *system.CombinedData) (*core.Record, error) {
 	sys.recordsMu.Lock()
 	defer sys.recordsMu.Unlock()
@@ -268,6 +281,10 @@ func (sys *System) createRecords(data *system.CombinedData) (*core.Record, error
 		return nil, err
 	}
 	hub := sys.manager.hub
+	// compare with the previous info before it's overwritten below
+	var prevInfo system.Info
+	_ = systemRecord.UnmarshalJSONField("info", &prevInfo)
+	rebooted := hasRebooted(prevInfo, data.Info, time.Now())
 	savedMonitorProbes := make(map[string]int64)
 	err = hub.RunInTransaction(func(txApp core.App) error {
 		// add system_stats record
@@ -284,21 +301,31 @@ func (sys *System) createRecords(data *system.CombinedData) (*core.Record, error
 		}
 
 		// add containers and container_stats records
-		if len(data.Containers) > 0 {
-			if data.Containers[0].Id != "" {
-				if err := createContainerRecords(txApp, data.Containers, sys.Id); err != nil {
-					return err
-				}
+		if len(data.Containers) > 0 && data.Containers[0].Id != "" {
+			if err := createContainerRecords(txApp, data.Containers, sys.Id); err != nil {
+				return err
 			}
+		}
+		// Stopped containers stay in the containers list but are left out of the
+		// history: they have no stats, so they would only add empty chart series.
+		if runningContainers := slices.DeleteFunc(slices.Clone(data.Containers), isStoppedContainer); len(runningContainers) > 0 {
 			containerStatsCollection, err := txApp.FindCachedCollectionByNameOrId("container_stats")
 			if err != nil {
 				return err
 			}
 			containerStatsRecord := core.NewRecord(containerStatsCollection)
 			containerStatsRecord.Set("system", systemRecord.Id)
-			containerStatsRecord.Set("stats", data.Containers)
+			containerStatsRecord.Set("stats", runningContainers)
 			containerStatsRecord.Set("type", "1m")
 			if err := txApp.SaveNoValidate(containerStatsRecord); err != nil {
+				return err
+			}
+		}
+
+		// Proxmox guests are only reported (possibly as an empty list) after a
+		// successful poll, which the agent signals with Info.Proxmox.
+		if data.Info.Proxmox != nil {
+			if err := createProxmoxRecords(txApp, data.Proxmox, sys.Id); err != nil {
 				return err
 			}
 		}
@@ -335,6 +362,8 @@ func (sys *System) createRecords(data *system.CombinedData) (*core.Record, error
 
 		// update system record (do this last because it triggers alerts and we need above records to be inserted first)
 		systemRecord.Set("status", up)
+		data.Info.Containers = getContainerCounts(data.Containers)
+		data.Info.LastSeen = time.Now().Unix()
 		// Distinguish an idle GPU from a system without GPU data (#2312)
 		info := struct {
 			system.Info
@@ -372,8 +401,47 @@ func (sys *System) createRecords(data *system.CombinedData) (*core.Record, error
 		if alertErr := hub.HandleNetworkMonitorAlerts(systemRecord, data.Monitors); alertErr != nil {
 			hub.Logger().Error("Error handling network monitor alerts", "err", alertErr)
 		}
+		if rebooted {
+			if alertErr := hub.HandleRebootAlert(systemRecord); alertErr != nil {
+				hub.Logger().Error("Error handling reboot alert", "err", alertErr)
+			}
+		}
 	}
 	return systemRecord, err
+}
+
+func getContainerCounts(stats []*container.Stats) []uint16 {
+	if len(stats) == 0 {
+		return nil
+	}
+	// The total counts only running containers, so stopped ones don't inflate it.
+	// Issues are unhealthy running containers plus crashed stopped ones.
+	var running, issues uint16
+	for _, stat := range stats {
+		if isStoppedContainer(stat) {
+			if isCrashedContainer(stat) {
+				issues++
+			}
+			continue
+		}
+		running++
+		if stat.Health == container.DockerHealthUnhealthy {
+			issues++
+		}
+	}
+	return []uint16{running, issues}
+}
+
+// isCrashedContainer reports whether a stopped container failed (see
+// container.IsCrashedStatus).
+func isCrashedContainer(c *container.Stats) bool {
+	return container.IsCrashedStatus(c.Status)
+}
+
+// isStoppedContainer reports whether the agent sent a container that is not
+// running (see container.IsStoppedStatus).
+func isStoppedContainer(c *container.Stats) bool {
+	return container.IsStoppedStatus(c.Status)
 }
 
 // sanitizeNilEntries removes null elements from agent-supplied slices and maps
@@ -383,6 +451,7 @@ func sanitizeNilEntries(data *system.CombinedData) {
 		return
 	}
 	data.Containers = slices.DeleteFunc(data.Containers, func(c *container.Stats) bool { return c == nil })
+	data.Proxmox = slices.DeleteFunc(data.Proxmox, func(g *proxmox.Guest) bool { return g == nil })
 	maps.DeleteFunc(data.Stats.ExtraFs, func(_ string, fs *system.FsStats) bool { return fs == nil })
 	maps.DeleteFunc(data.Stats.ZfsPools, func(_ string, p *system.ZfsPool) bool { return p == nil })
 }
@@ -613,11 +682,12 @@ func createContainerRecords(app core.App, data []*container.Stats, systemId stri
 	valueStrings := make([]string, 0, len(data))
 	for i, container := range data {
 		suffix := fmt.Sprintf("%d", i)
-		valueStrings = append(valueStrings, fmt.Sprintf("({:id%[1]s}, {:system}, {:name%[1]s}, {:image%[1]s}, {:ports%[1]s}, {:status%[1]s}, {:health%[1]s}, {:cpu%[1]s}, {:memory%[1]s}, {:net%[1]s}, {:updateAvailable%[1]s}, {:updated})", suffix))
+		valueStrings = append(valueStrings, fmt.Sprintf("({:id%[1]s}, {:system}, {:name%[1]s}, {:image%[1]s}, {:ports%[1]s}, {:stack%[1]s}, {:status%[1]s}, {:health%[1]s}, {:cpu%[1]s}, {:memory%[1]s}, {:net%[1]s}, {:updateAvailable%[1]s}, {:updated})", suffix))
 		params["id"+suffix] = container.Id
 		params["name"+suffix] = container.Name
 		params["image"+suffix] = container.Image
 		params["ports"+suffix] = container.Ports
+		params["stack"+suffix] = container.Stack
 		params["status"+suffix] = container.Status
 		params["health"+suffix] = container.Health
 		params["cpu"+suffix] = container.Cpu
@@ -630,7 +700,7 @@ func createContainerRecords(app core.App, data []*container.Stats, systemId stri
 		params["updateAvailable"+suffix] = container.UpdateAvailable
 	}
 	queryString := fmt.Sprintf(
-		"INSERT INTO containers (id, system, name, image, ports, status, health, cpu, memory, net, updatable, updated) VALUES %s ON CONFLICT(id) DO UPDATE SET name = excluded.name, image = excluded.image, ports = excluded.ports, status = excluded.status, health = excluded.health, cpu = excluded.cpu, memory = excluded.memory, net = excluded.net, updatable = excluded.updatable, updated = excluded.updated WHERE containers.system = excluded.system",
+		"INSERT INTO containers (id, system, name, image, ports, stack, status, health, cpu, memory, net, updatable, updated) VALUES %s ON CONFLICT(id) DO UPDATE SET name = excluded.name, image = excluded.image, ports = excluded.ports, stack = excluded.stack, status = excluded.status, health = excluded.health, cpu = excluded.cpu, memory = excluded.memory, net = excluded.net, updatable = excluded.updatable, updated = excluded.updated WHERE containers.system = excluded.system",
 		strings.Join(valueStrings, ","),
 	)
 	_, err := app.DB().NewQuery(queryString).Bind(params).Execute()
@@ -805,9 +875,6 @@ func (sys *System) setAgentVersion(v semver.Version) {
 // Each fetch decodes into a new struct: CBOR leaves fields the agent omits
 // untouched, and real-time and regular updates may fetch concurrently.
 func (sys *System) fetchDataFromAgent(options common.DataRequestOptions) (*system.CombinedData, error) {
-	if data, handled, err := sys.fetchDataFromSignoz(options); handled {
-		return data, err
-	}
 	if sys.WsConn != nil && sys.WsConn.IsConnected() {
 		wsData, err := sys.fetchDataViaWebSocket(options)
 		if err == nil {
@@ -858,9 +925,6 @@ func (sys *System) fetchDataViaWebSocket(options common.DataRequestOptions) (*sy
 
 // FetchContainerInfoFromAgent fetches container info from the agent
 func (sys *System) FetchContainerInfoFromAgent(containerID string) (string, error) {
-	if _, ok := sys.signozHost(); ok {
-		return fmt.Sprintf("{\"info\":%q}", signozNoDetails), nil
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var result string
@@ -870,9 +934,6 @@ func (sys *System) FetchContainerInfoFromAgent(containerID string) (string, erro
 
 // FetchContainerLogsFromAgent fetches container logs from the agent
 func (sys *System) FetchContainerLogsFromAgent(containerID string) (string, error) {
-	if out, handled, err := sys.signozContainerLogs(containerID); handled {
-		return out, err
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var result string
@@ -882,9 +943,6 @@ func (sys *System) FetchContainerLogsFromAgent(containerID string) (string, erro
 
 // FetchSystemdInfoFromAgent fetches detailed systemd service information from the agent
 func (sys *System) FetchSystemdInfoFromAgent(serviceName string) (systemd.ServiceDetails, error) {
-	if _, ok := sys.signozHost(); ok {
-		return systemd.ServiceDetails{"Info": signozNoDetails}, nil
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var result systemd.ServiceDetails
@@ -894,9 +952,6 @@ func (sys *System) FetchSystemdInfoFromAgent(serviceName string) (systemd.Servic
 
 // FetchSystemdLogsFromAgent fetches recent journal entries for a systemd service from the agent.
 func (sys *System) FetchSystemdLogsFromAgent(serviceName string) (string, error) {
-	if out, handled, err := sys.signozSystemdLogs(serviceName); handled {
-		return out, err
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var result string
