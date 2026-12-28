@@ -17,6 +17,10 @@ permissions:
 env:
   OCI_REGISTRY: ghcr.io/henrygd/beszel-charts
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     name: Detect changed charts
